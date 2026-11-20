@@ -1,4 +1,6 @@
 from torch import nn
+import torch
+import torch.nn.functional as F
 
 class Stem(nn.Module):
     def __init__(self, in_channels, out_channels):
@@ -67,28 +69,22 @@ class StackedDepthwiseSeparableConvGapCNN(nn.Module):
         return self.classifier(x)
 
 
-def grad_cam(model, x, target=None):
-    """
-    Grad-CAM without hooks. Run it on the EAGER model (not the torch.compile'd wrapper;
-    both share the same weights).
-
-    x: (B, 3, H, W). target: class index per image (default: predicted class).
-    Returns (cam, logits): cam is (B, 1, H, W) scaled to [0, 1].
-    """
+def grad_cam(model, x, target=None, k=None, upsample=False):
     was_training = model.training
-    model.eval()  # BN uses running stats -> images don't affect each other
+    model.eval()
+    k = len(model.features) if k is None else k      # k=2 -> output of stack 1 (64ch, 32x32)
     with torch.enable_grad():
-        feats = model.features(x)  # (B, 128, h, w): what your hook used to capture
-        feats.retain_grad()  # ask autograd to keep .grad on this non-leaf tensor
-        logits = model.classifier(feats)
+        feats = model.features[:k](x)
+        feats.retain_grad()
+        logits = model.classifier(model.features[k:](feats))
         if target is None:
             target = logits.argmax(1)
         model.zero_grad(set_to_none=True)
         logits.gather(1, target[:, None]).sum().backward()
-
-    weights = feats.grad.mean(dim=(2, 3), keepdim=True)  # one weight per channel
-    cam = F.relu((weights * feats.detach()).sum(1, keepdim=True))  # weighted sum of channels
-    cam = F.interpolate(cam, size=x.shape[-2:], mode="bilinear", align_corners=False)
+    weights = feats.grad.mean(dim=(2, 3), keepdim=True)
+    cam = F.relu((weights * feats.detach()).sum(1, keepdim=True))
+    if upsample:
+        cam = F.interpolate(cam, size=x.shape[-2:], mode="bilinear", align_corners=False)
     cam = cam - cam.amin(dim=(2, 3), keepdim=True)
     cam = cam / cam.amax(dim=(2, 3), keepdim=True).clamp_min(1e-8)
     model.train(was_training)
