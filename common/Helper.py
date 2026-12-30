@@ -11,34 +11,28 @@ class Helper:
     def __init__(self,device):
         self.device = device
 
-    def load_data(self, train_dir, val_dir , img_size, batch_size):
+    @staticmethod
+    def load_data(train_dir, val_dir, img_size, batch_size):
         """
         Load the dataset from the specified directory and apply preprocessing.
         """
+        norm = Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5])
 
-        train_transforms = Compose(
-            [
-                ConvertToRGB(),
-                Resize((img_size, img_size)),
-                RandomHorizontalFlip(),
-                ToTensor(),
-                Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
-            ]
-        )
+        train_transforms = Compose([
+            ConvertToRGB(),
+            Resize((img_size, img_size)),
+            RandomHorizontalFlip(),
+            ToTensor(),
+            norm,
+        ])
+        eval_transforms = Compose([
+            ConvertToRGB(),
+            Resize((img_size, img_size)),
+            ToTensor(),
+            norm,
+        ])
 
-        train_dataset = ImageFolder(
-            root=train_dir,
-            transform=train_transforms
-        )
-
-        eval_transforms = Compose(
-            [
-                ConvertToRGB(),
-                Resize((img_size, img_size)),
-                ToTensor(),
-                Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
-            ]
-        )
+        train_dataset = ImageFolder(root=train_dir, transform=train_transforms)
         test_dataset = ImageFolder(root=val_dir, transform=eval_transforms)
 
         train_loader = DataLoader(
@@ -47,17 +41,18 @@ class Helper:
             shuffle=True,
             num_workers=6,
             pin_memory=True,
-            persistent_workers=True
+            persistent_workers=True,
         )
-
         test_loader = DataLoader(
             dataset=test_dataset,
             batch_size=batch_size,
-            shuffle=True,
+            shuffle=False,  # no need to shuffle for evaluation
             num_workers=6,
             pin_memory=True,
             persistent_workers=True,
         )
+
+        return train_loader, test_loader
 
     def train(self , dataloader, model, loss_fn, optimizer):
         size = len(dataloader.dataset)
@@ -94,6 +89,7 @@ class Helper:
                 correct += (pred.argmax(1) == y).sum().item()
         return total_loss / size, correct / size
 
+    @staticmethod
     def plot_history(self,history, title=""):
         import matplotlib.pyplot as plt
 
@@ -150,43 +146,54 @@ class Helper:
         model.load_state_dict(load(ckpt))  # restore best epoch
         return history
 
-    def prune_iterative(self, architecture , unpruned_model_path , train_loader, test_loader, loss_fn, num_classes):
-        import torch_pruning as tp
+def prune_iterative(self, architecture, unpruned_model_path, train_loader, test_loader,
+                    loss_fn, num_classes, threshold=0.99, max_iters=10, ratio=0.1):
+    import torch_pruning as tp
 
-        history = []
+    history = []
+    last_test_acc = 1.0             # so the loop starts
+    current_path = unpruned_model_path
+    i = 0
 
-        last_test_acc = 0
+    while last_test_acc > threshold and i < max_iters:
+        model = architecture(num_classes=num_classes)
+        model = tp.load_state_dict(
+            model,
+            state_dict=load(current_path, map_location=self.device, weights_only=False),
+        )
+        model = model.to(self.device)
+        model.eval()
 
-        i=0
-        while last_test_acc > 0.99:
+        pruner = tp.pruner.MagnitudePruner(
+            model,
+            example_inputs=randn(1, 3, 128, 128).to(self.device),
+            importance=tp.importance.MagnitudeImportance(p=2),
+            pruning_ratio=ratio,
+            ignored_layers=[model.classifier[-1]],  # keep the output layer
+        )
+        pruner.step()
 
-            model = architecture(num_classes=num_classes)
-            model = tp.load_state_dict(model, state_dict=load(f"final_arch_pruned_v{i}.pth" if i != 0 else unpruned_model_path ,
-                                                                    map_location=self.device,
-                                                                    weights_only=False))
-            model = model.to(self.device)
-            model.eval()
-            pruner = tp.pruner.MagnitudePruner(
-                model, example_inputs=randn(1, 3, 128, 128).to(self.device),
-                importance=tp.importance.MagnitudeImportance(p=2),
-                pruning_ratio=0.1,
-                ignored_layers=[model.classifier[-1]])  # keep the output layer
-            pruner.step()
-            test_loss, test_acc = self.evaluate(test_loader, model, loss_fn)
-            print(f"After prune : test loss {test_loss:.4f} acc {test_acc:.2%}")
-            print("========================Retraining===============================")
-            optimizer = Adam(model.parameters(), lr=0.01)
-            history.append(self.fit(model, train_loader, test_loader, loss_fn, optimizer))
-            print("========================Retraining Done===============================")
-            test_loss, test_acc = self.evaluate(test_loader, model, loss_fn)
-            print(f"After retraining : test loss {test_loss:.4f} acc {test_acc:.2%}")
-            print("========================Fine Tuning===============================")
-            optimizer = Adam(model.parameters(), lr=0.0001)
-            history.append(self.fit(model, train_loader, test_loader, loss_fn, optimizer))
-            print("========================Fine Tuning Done===============================")
-            print(f"After fine tuning : test loss {test_loss:.4f} acc {test_acc:.2%}")
-            i+=1
-            if test_acc > 0.99:
-                save(tp.state_dict(model), f"final_arch_pruned_v{i + 1}.pth")
+        test_loss, test_acc = self.evaluate(test_loader, model, loss_fn)
+        print(f"After prune : test loss {test_loss:.4f} acc {test_acc:.2%}")
 
-        return history
+        print("========================Retraining===============================")
+        optimizer = Adam(model.parameters(), lr=0.01)
+        history.append(self.fit(model, train_loader, test_loader, loss_fn, optimizer))
+        test_loss, test_acc = self.evaluate(test_loader, model, loss_fn)
+        print(f"After retraining : test loss {test_loss:.4f} acc {test_acc:.2%}")
+
+        print("========================Fine Tuning===============================")
+        optimizer = Adam(model.parameters(), lr=0.0001)
+        history.append(self.fit(model, train_loader, test_loader, loss_fn, optimizer))
+        test_loss, test_acc = self.evaluate(test_loader, model, loss_fn)  # re-evaluate
+        print(f"After fine tuning : test loss {test_loss:.4f} acc {test_acc:.2%}")
+
+        i += 1
+        last_test_acc = test_acc
+
+        # only keep checkpoints that still meet the threshold
+        if test_acc > threshold:
+            current_path = f"final_arch_pruned_v{i}.pth"
+            save(tp.state_dict(model), current_path)
+
+    return history, current_path    # current_path = last model that met the threshold
